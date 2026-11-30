@@ -6,6 +6,7 @@ use serde_json;
 use std::env;
 use std::env::consts::{ARCH, OS};
 use std::fs;
+use std::fs::{File};
 use std::io::copy;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -124,18 +125,17 @@ fn is_in_path(dest_folder: &Path) -> bool {
 }
 
 fn find_executable(tmp_dir: &Path) -> Option<PathBuf> {
-    for entry in WalkDir::new(tmp_dir).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        let is_exe = path
-            .metadata()
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-            .unwrap_or(false);
-
-        if is_exe {
-            return Some(path.to_path_buf());
-        }
-    }
-    None
+    WalkDir::new(tmp_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .metadata()
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+                .unwrap_or(false)
+        })
+        .min_by_key(|e| (e.depth(), e.path().to_path_buf()))
+        .map(|e| e.into_path())
 }
 
 fn make_executable(path: &Path) -> std::io::Result<()> {
@@ -478,19 +478,19 @@ fn install(
 
     info!(target: &log_target, "Downloading asset into {}", tmp_download_path.display());
     let mut response = reqwest::blocking::get(url)?;
-    let mut out_file = std::fs::File::create(&tmp_download_path)?;
+    let mut out_file = File::create(&tmp_download_path)?;
     copy(&mut response, &mut out_file)?;
     drop(out_file);
 
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".gz") {
         info!(target: &log_target, "Extracting gzip archive...");
-        let tar_gz = std::fs::File::open(tmp_download_path)?;
+        let tar_gz = File::open(tmp_download_path)?;
         let tar = flate2::read::GzDecoder::new(tar_gz);
         let mut archive = tar::Archive::new(tar);
         archive.unpack(&tmp_dir)?;
     } else if name.ends_with(".zip") {
         info!(target: &log_target, "Extracting zip archive...");
-        let file = std::fs::File::open(tmp_download_path)?;
+        let file = File::open(tmp_download_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         archive.extract(&tmp_dir)?;
     } else {
@@ -519,12 +519,9 @@ fn install(
     }
 
     // set modification date to release date
-    let mtime = filetime::FileTime::from_unix_time(
-        release_datetime.unix_timestamp(),
-        release_datetime.nanosecond(),
-    );
-
-    filetime::set_file_mtime(&installation_path, mtime)?;
+    let release_sys_time: std::time::SystemTime = release_datetime.into();
+    let times = std::fs::FileTimes::new().set_modified(release_sys_time);
+    std::fs::set_times(&installation_path, times)?;
 
     info!(target: &log_target, "Installed executable into {}", display_tilde(&installation_path));
 
